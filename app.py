@@ -68,6 +68,9 @@ MAX_CHARS = int(os.environ.get("MAX_CHARS", "5000"))
 PUBLIC_MODE = os.environ.get("PUBLIC_MODE", "0") == "1"
 PUBLIC_DAILY_CHARS = int(os.environ.get("PUBLIC_DAILY_CHARS", "8000"))
 PUBLIC_MAX_CHARS = int(os.environ.get("PUBLIC_MAX_CHARS", "2000"))
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+# Sites whose visitors must be signed in to Digital Studio (Firebase) to use the AI. Default: Digital Studio only.
+FIREBASE_ORIGINS = [o.strip() for o in os.environ.get("FIREBASE_ORIGINS", "https://digital-studio1.netlify.app").split(",") if o.strip()]
 ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 REPO = "rhasspy/piper-voices"
 # Piper voices: "1" = offer them (checked at startup, downloaded the first time someone uses one),
@@ -200,7 +203,7 @@ threading.Thread(target=load_voices, daemon=True).start()
 app = FastAPI(title="Voice AI Studio worker", docs_url=None, redoc_url=None)
 if ALLOWED_ORIGINS:
     app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["GET", "POST"],
-                       allow_headers=["Authorization", "Content-Type"], expose_headers=["X-Duration", "X-Remaining"])
+                       allow_headers=["Authorization", "Content-Type", "X-Firebase-Auth"], expose_headers=["X-Duration", "X-Remaining"])
 
 # ---- access control -------------------------------------------------------
 _usage: dict = defaultdict(lambda: [0, ""])   # visitor -> [chars used, day]
@@ -217,10 +220,123 @@ def visitor(request: Request) -> str:
     return fwd.split(",")[0].strip() or (request.client.host if request.client else "unknown")
 
 
-def require_access(request: Request, authorization) -> bool:
+# ---- Digital Studio accounts (Firebase) -------------------------------------
+# The browser sends its Firebase ID token in X-Firebase-Auth. The worker reads the user's own
+# record from Firestore WITH that token: Firestore only answers if the token is genuine, so no
+# extra library or service account is needed. Plan limits come from settings/plans (public).
+DEFAULT_LIMITS = {"free": 20, "premium": 200, "pro": 1000, "business": 5000}
+_fb_cache: dict = {}            # token -> (expires, user dict)
+_fb_plans = {"t": 0.0, "limits": dict(DEFAULT_LIMITS)}
+_fb_count: dict = defaultdict(lambda: [0, ""])   # uid -> [uses, day]
+_fb_lock = threading.Lock()
+
+
+def _jwt_uid(token: str) -> str:
+    import base64
+    try:
+        part = token.split(".")[1]
+        data = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        if data.get("aud") != FIREBASE_PROJECT_ID or data.get("exp", 0) < time.time():
+            return ""
+        return str(data.get("user_id") or data.get("sub") or "")
+    except Exception:
+        return ""
+
+
+def _fs_value(v):
+    if not isinstance(v, dict):
+        return v
+    for k in ("stringValue", "booleanValue"):
+        if k in v:
+            return v[k]
+    if "integerValue" in v:
+        return int(v["integerValue"])
+    if "doubleValue" in v:
+        return float(v["doubleValue"])
+    if "mapValue" in v:
+        return {k: _fs_value(x) for k, x in v["mapValue"].get("fields", {}).items()}
+    if "arrayValue" in v:
+        return [_fs_value(x) for x in v["arrayValue"].get("values", [])]
+    return None
+
+
+def _fs_get(path: str, token: str = ""):
+    url = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}/databases/(default)/documents/{path}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return {k: _fs_value(v) for k, v in json.loads(r.read()).get("fields", {}).items()}
+
+
+def _plan_limits() -> dict:
+    if time.time() - _fb_plans["t"] > 600:
+        _fb_plans["t"] = time.time()
+        try:
+            lst = _fs_get("settings/plans").get("list") or []
+            lim = {p["id"]: int(p.get("limits", {}).get("aiPerDay", 20)) for p in lst if p.get("id")}
+            if lim:
+                _fb_plans["limits"] = lim
+        except Exception as e:
+            log.info("plans not loaded: %s", e)
+    return _fb_plans["limits"]
+
+
+def firebase_user(request: Request):
+    token = request.headers.get("x-firebase-auth", "").strip()
+    if not token or not FIREBASE_PROJECT_ID:
+        return None
+    hit = _fb_cache.get(token)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    uid = _jwt_uid(token)
+    if not uid:
+        return None
+    try:
+        doc = _fs_get(f"users/{uid}", token)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return None
+        raise HTTPException(503, "account check failed, try again")
+    except Exception:
+        raise HTTPException(503, "account check failed, try again")
+    user = {"uid": uid, "role": doc.get("role", "user"), "status": doc.get("status", "active"),
+            "plan": doc.get("plan", "free"), "until": int(doc.get("planUntil") or 0)}
+    if len(_fb_cache) > 5000:
+        _fb_cache.clear()
+    _fb_cache[token] = (time.time() + 300, user)
+    return user
+
+
+def charge_account(user: dict) -> bool:
+    """Counts one AI use for a signed-in Digital Studio user. Returns True for paying users and staff."""
+    if user["status"] == "suspended":
+        raise HTTPException(403, "account suspended")
+    staff = user["role"] in ("owner", "admin", "support")
+    paid = user["plan"] != "free" and user["until"] > time.time() * 1000
+    limits = _plan_limits()
+    limit = limits.get(user["plan"] if paid else "free", DEFAULT_LIMITS["free"])
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with _fb_lock:
+        used, d = _fb_count[user["uid"]]
+        if d != day:
+            used = 0
+        if not staff and used >= limit:
+            raise HTTPException(429, f"daily AI limit reached for your plan ({limit})")
+        _fb_count[user["uid"]] = [used + 1, day]
+    return paid or staff
+
+
+def require_access(request: Request, authorization, kind: str = "") -> bool:
     """Returns True for the trusted server, False for a public visitor; raises otherwise."""
     if has_token(authorization):
         return True
+    origin = request.headers.get("origin", "")
+    if FIREBASE_PROJECT_ID and origin in FIREBASE_ORIGINS and kind:
+        user = firebase_user(request)
+        if not user:
+            raise HTTPException(401, "please sign in to Digital Studio again")
+        if origin not in ALLOWED_ORIGINS:
+            raise HTTPException(401, "not allowed")
+        return charge_account(user)
     if PUBLIC_MODE and request.headers.get("origin", "") in ALLOWED_ORIGINS:
         return False
     if not TOKEN and not PUBLIC_MODE:
@@ -386,7 +502,7 @@ def speak_step(req, text: str) -> bytes:
 
 @app.post("/synthesize")
 def synthesize(req: SynthesisRequest, request: Request, authorization=Header(default=None)):
-    trusted = require_access(request, authorization)
+    trusted = require_access(request, authorization, "synthesize")
     if req.voice_id not in piper_available and req.voice_id not in edge_voices:
         raise HTTPException(404, "voice not available")
     if not trusted and len(req.text) > PUBLIC_MAX_CHARS:
@@ -486,7 +602,7 @@ def charge_stt(who: str, seconds: float) -> None:
 @app.post("/transcribe")
 def transcribe(request: Request, file: UploadFile = File(...), language: str = Form("auto"),
                task: str = Form("transcribe"), authorization=Header(default=None)):
-    trusted = require_access(request, authorization)
+    trusted = require_access(request, authorization, "transcribe")
     if not ENABLE_STT or WhisperModel is None:
         raise HTTPException(503, "speech to text is turned off on this server")
     raw = file.file.read(200 * 1024 * 1024 + 1)
@@ -526,7 +642,7 @@ class TranslateRequest(BaseModel):
 
 @app.post("/translate")
 def translate(req: TranslateRequest, request: Request, authorization=Header(default=None)):
-    trusted = require_access(request, authorization)
+    trusted = require_access(request, authorization, "translate")
     if not ENABLE_TRANSLATE or GoogleTranslator is None:
         raise HTTPException(503, "translation is turned off on this server")
     if req.target not in ("sw", "en", "ar") or req.source not in ("auto", "sw", "en", "ar"):
@@ -662,7 +778,7 @@ class WriteRequest(BaseModel):
 
 @app.post("/write")
 def write(req: WriteRequest, request: Request, authorization=Header(default=None)):
-    trusted = require_access(request, authorization)
+    trusted = require_access(request, authorization, "write")
     if not (GEMINI_API_KEY or GROQ_API_KEY):
         raise HTTPException(503, "the writing assistant is off: add GEMINI_API_KEY or GROQ_API_KEY on the server")
     if req.task not in TASKS:

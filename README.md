@@ -82,3 +82,11 @@ Free tiers can change their limits; check each provider's terms before charging 
 There is currently **no free, open male Kiswahili voice** in Piper. Voices that fail to download are left out automatically.
 
 Voices are MIT-licensed models from `rhasspy/piper-voices`; check each voice's model card for its dataset licence before commercial use.
+
+## Digital Studio accounts (v7)
+
+Set `FIREBASE_PROJECT_ID` on Render (Environment) to your Firebase project id (for example `digital-studio-ab12c`).
+Then visitors from `FIREBASE_ORIGINS` (default `https://digital-studio1.netlify.app`) must be signed in to Digital Studio to use the AI,
+and each account gets the daily AI limit of its plan (read from Firestore `settings/plans`). Paying users and staff skip the
+public character limits. Other sites in `ALLOWED_ORIGINS` (such as abuuaisha-digital.netlify.app) keep working as before.
+No extra library or service-account key is needed: the worker checks each sign-in by asking Firestore with the user's own token.
