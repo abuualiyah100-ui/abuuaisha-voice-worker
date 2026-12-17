@@ -83,9 +83,9 @@ PUBLIC_DAILY_STT_SECONDS = int(os.environ.get("PUBLIC_DAILY_STT_SECONDS", "1200"
 ENABLE_TRANSLATE = os.environ.get("ENABLE_TRANSLATE", "1") == "1"
 TRANSLATE_MAX_CHARS = int(os.environ.get("TRANSLATE_MAX_CHARS", "20000"))
 # Writing assistant: set ONE of these keys in the server's environment (never in the website).
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")        # empty = pick a current "flash" model automatically
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "")            # empty = llama-3.3-70b-versatile, or the best one listed
 PIPER_KEEP = int(os.environ.get("PIPER_KEEP", "2"))   # how many Piper voices stay loaded in memory
 
@@ -594,7 +594,7 @@ def http_json(url, body=None, headers=None, timeout=60):
 
 def gemini_models():
     if "gemini" not in _model_cache:
-        data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}&pageSize=200")
+        data = http_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", headers={"x-goog-api-key": GEMINI_API_KEY})
         names = [m["name"].split("/", 1)[1] for m in data.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", [])]
         flash = [n for n in names if "flash" in n and "lite" not in n and "image" not in n and "tts" not in n and "exp" not in n]
         def ver(n):
@@ -610,9 +610,10 @@ def call_gemini(system, user):
     last = None
     for model in models:
         try:
-            data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}",
+            data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                              {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
-                              "generationConfig": {"temperature": 0.85, "maxOutputTokens": 1500}})
+                              "generationConfig": {"temperature": 0.85, "maxOutputTokens": 1500}},
+                             headers={"x-goog-api-key": GEMINI_API_KEY})
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts).strip()
         except Exception as exc:  # try the next model (e.g. an old name that was retired)
