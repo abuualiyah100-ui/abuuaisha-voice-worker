@@ -8,7 +8,9 @@ app_port: 7860
 pinned: false
 ---
 
-# ABUUAISHA DIGITAL STUDIO speech worker (v5)
+# ABUUAISHA DIGITAL STUDIO speech worker (v6)
+
+v6 adds AI design (`/write` tasks `design` and `rewrite`) and free photo search (`/images`, `/image`) from Openverse (openly licensed photos; most need credit to the creator, which the app shows).
 
 v5 adds the **writing assistant** (`/write`): video scripts, adverts, captions with hashtags, ideas, titles and more, in Kiswahili, English or Arabic.
 

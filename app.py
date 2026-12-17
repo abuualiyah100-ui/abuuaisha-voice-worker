@@ -1,5 +1,6 @@
 """
-ABUUAISHA DIGITAL STUDIO speech worker (v5).
+ABUUAISHA DIGITAL STUDIO speech worker (v6).
+New in v6: AI design ("design" and "rewrite" writing tasks) and free photo search (/images, /image) through Openverse.
 New in v5: /write (scripts, captions, hashtags, ideas) through a free Gemini or Groq API key kept on this server.
 New in v4: /transcribe (speech to text with timestamps, for subtitles) and /translate.
 Two free engines, both returning WAV audio:
@@ -273,6 +274,7 @@ def capabilities(request: Request, authorization=Header(default=None)):
         "translate": ENABLE_TRANSLATE and GoogleTranslator is not None,
         "languages": ["sw", "en", "ar"],
         "write": bool(GEMINI_API_KEY or GROQ_API_KEY),
+        "photos": True,
     }
 
 
@@ -579,6 +581,12 @@ TASKS = {
     "music": "Suggest background music for this video: 6 suggestions of mood, genre and tempo (BPM), each with one line on where in the video it fits. Do not name copyrighted songs.",
     "edit": "Give practical editing suggestions for this video: cuts, pacing, transitions, captions, colour and sound, as a short checklist.",
     "poster": "Give 5 poster design ideas: headline text, layout, colours and imagery for each, as short bullet points.",
+    "rewrite": "Rewrite the user's text following the instruction given before it. Keep the same language unless the instruction says otherwise. Output only the new text, no quotes or explanations.",
+    "design": ("Plan one graphic design (poster, flyer or social post) from the user's request. Reply with ONLY a JSON object with these keys: "
+               '"headline" (max 6 words, catchy), "sub" (max 12 words), "body" (max 25 words, may be empty), "cta" (max 4 words, may be empty), '
+               '"contact" (phone/place/date the user gave, else empty), "colors" (array of 3 hex colours: main background, accent, dark), '
+               '"font" (one of: Poppins, Montserrat, Bebas Neue, Anton, Oswald, Playfair Display, Lobster, Pacifico, Dancing Script, Tajawal, Cairo, Amiri), '
+               '"emoji" (one fitting emoji), "photo" (2-4 English words to search a background photo, or empty). Use only facts the user gave.'),
 }
 TONES = {"friendly": "warm and friendly", "formal": "formal and respectful", "funny": "light and funny", "inspiring": "inspiring and positive", "expert": "expert and educational, accurate and careful"}
 LENGTHS = {"short": "Keep it short.", "medium": "Medium length.", "long": "It can be long and detailed."}
@@ -605,14 +613,14 @@ def gemini_models():
     return _model_cache["gemini"]
 
 
-def call_gemini(system, user):
+def call_gemini(system, user, as_json=False):
     models = [GEMINI_MODEL] if GEMINI_MODEL else gemini_models()[:3]
     last = None
     for model in models:
         try:
             data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                              {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
-                              "generationConfig": {"temperature": 0.85, "maxOutputTokens": 1500}},
+                              "generationConfig": {"temperature": 0.85, "maxOutputTokens": 1500, **({"responseMimeType": "application/json"} if as_json else {})}},
                              headers={"x-goog-api-key": GEMINI_API_KEY})
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts).strip()
@@ -621,7 +629,7 @@ def call_gemini(system, user):
     raise RuntimeError(f"gemini failed: {last}")
 
 
-def call_groq(system, user):
+def call_groq(system, user, as_json=False):
     models = [GROQ_MODEL] if GROQ_MODEL else ["llama-3.3-70b-versatile"]
     if not GROQ_MODEL:
         try:
@@ -634,7 +642,7 @@ def call_groq(system, user):
     for model in models:
         try:
             data = http_json("https://api.groq.com/openai/v1/chat/completions",
-                             {"model": model, "temperature": 0.85, "max_tokens": 1500,
+                             {"model": model, "temperature": 0.85, "max_tokens": 1500, **({"response_format": {"type": "json_object"}} if as_json else {}),
                               "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
                              headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
             return data["choices"][0]["message"]["content"].strip()
@@ -669,9 +677,80 @@ def write(req: WriteRequest, request: Request, authorization=Header(default=None
               "Do not invent facts, statistics, prices or medical claims; if something must be filled in, leave a clear blank like ___.")
     user = f"Task: {TASKS[req.task]}\n\nTopic or text from the user:\n{req.prompt.strip()}"
     try:
-        text = call_gemini(system, user) if GEMINI_API_KEY else call_groq(system, user)
+        as_json = req.task == "design"
+        text = call_gemini(system, user, as_json) if GEMINI_API_KEY else call_groq(system, user, as_json)
     except Exception:
         log.exception("write failed")
         raise HTTPException(502, "the writing service didn't answer; try again")
+    if req.task == "design":
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            data = json.loads(m.group(0) if m else text)
+        except Exception:
+            raise HTTPException(502, "the design answer was not complete; try again")
+        return {"text": "", "task": req.task, "data": data}
     text = re.sub(r"^\s*#{1,6}\s+", "", text, flags=re.M).replace("**", "")
     return {"text": text, "task": req.task}
+
+
+# ---- free photos (v6): Openverse, openly licensed images; the server fetches the file so the app can edit it -------
+OPENVERSE = "https://api.openverse.org/v1"
+UA = {"User-Agent": "DigitalStudio/1.0 (+https://digital-studio1.netlify.app)"}
+_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def ov_get(path):
+    req = urllib.request.Request(OPENVERSE + path, headers=UA)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+@app.get("/images")
+def images(request: Request, q: str = "", page: int = 1, authorization=Header(default=None)):
+    trusted = require_access(request, authorization)
+    q = q.strip()[:80]
+    if not q:
+        raise HTTPException(422, "type what to search for")
+    if not trusted:
+        charge_public(visitor(request), 40)
+    from urllib.parse import urlencode
+    try:
+        data = ov_get("/images/?" + urlencode({"q": q, "page": max(1, min(page, 5)), "license_type": "commercial,modification", "mature": "false"}))
+    except Exception:
+        log.exception("openverse search failed")
+        raise HTTPException(502, "the photo library didn't answer; try again")
+    out = []
+    for it in data.get("results", []):
+        out.append({"id": it.get("id"), "thumb": it.get("thumbnail"), "w": it.get("width"), "h": it.get("height"), "title": it.get("title") or "",
+                    "creator": it.get("creator") or "", "license": (it.get("license") or "").upper(), "license_version": it.get("license_version") or "",
+                    "attribution": it.get("attribution") or "", "page": it.get("foreign_landing_url") or ""})
+    return {"results": out, "page": page}
+
+
+@app.get("/image")
+def image(request: Request, id: str = "", authorization=Header(default=None)):
+    trusted = require_access(request, authorization)
+    if not _ID.match(id or ""):
+        raise HTTPException(422, "bad image id")
+    if not trusted:
+        charge_public(visitor(request), 60)
+    try:
+        info = ov_get(f"/images/{id}/")
+    except Exception:
+        raise HTTPException(404, "image not found")
+    for url in [info.get("url"), info.get("thumbnail")]:   # the address comes from Openverse, not from the visitor
+        if not url or not url.startswith("https://"):
+            continue
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                ctype = r.headers.get("Content-Type", "").split(";")[0]
+                if not ctype.startswith("image/"):
+                    continue
+                body = r.read(12 * 1024 * 1024 + 1)
+                if len(body) > 12 * 1024 * 1024:
+                    continue
+                return Response(body, media_type=ctype, headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            continue
+    raise HTTPException(502, "couldn't download that photo; pick another")
