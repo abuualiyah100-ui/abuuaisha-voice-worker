@@ -1,5 +1,6 @@
 """
-ABUUAISHA DIGITAL STUDIO speech worker (v4).
+ABUUAISHA DIGITAL STUDIO speech worker (v5).
+New in v5: /write (scripts, captions, hashtags, ideas) through a free Gemini or Groq API key kept on this server.
 New in v4: /transcribe (speech to text with timestamps, for subtitles) and /translate.
 Two free engines, both returning WAV audio:
   * Microsoft neural voices through the `edge-tts` package (no account or key; needs internet).
@@ -15,6 +16,9 @@ Two ways to call it:
     with a per-visitor daily character limit. Meant for testing; turn it off in production.
 """
 import array
+import json
+import urllib.error
+import urllib.request
 import asyncio
 import io
 import subprocess
@@ -78,6 +82,11 @@ PUBLIC_DAILY_STT_SECONDS = int(os.environ.get("PUBLIC_DAILY_STT_SECONDS", "1200"
 # Translation uses the free Google Translate web service through deep-translator (no key, unofficial).
 ENABLE_TRANSLATE = os.environ.get("ENABLE_TRANSLATE", "1") == "1"
 TRANSLATE_MAX_CHARS = int(os.environ.get("TRANSLATE_MAX_CHARS", "20000"))
+# Writing assistant: set ONE of these keys in the server's environment (never in the website).
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "")        # empty = pick a current "flash" model automatically
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "")            # empty = llama-3.3-70b-versatile, or the best one listed
 PIPER_KEEP = int(os.environ.get("PIPER_KEEP", "2"))   # how many Piper voices stay loaded in memory
 
 # Gender is only filled in where public voice listings agree; otherwise it is None
@@ -263,6 +272,7 @@ def capabilities(request: Request, authorization=Header(default=None)):
         "stt_max_seconds": STT_MAX_SECONDS if trusted else min(STT_MAX_SECONDS, PUBLIC_STT_MAX_SECONDS),
         "translate": ENABLE_TRANSLATE and GoogleTranslator is not None,
         "languages": ["sw", "en", "ar"],
+        "write": bool(GEMINI_API_KEY or GROQ_API_KEY),
     }
 
 
@@ -553,3 +563,114 @@ def translate(req: TranslateRequest, request: Request, authorization=Header(defa
         log.exception("translation failed")
         raise HTTPException(502, "the translation service didn't answer; try again")
     return {"texts": out, "target": req.target}
+
+
+# ---- writing assistant (v5) ---------------------------------------------------
+LANG_NAME = {"sw": "Kiswahili (Tanzanian)", "en": "English", "ar": "Arabic (Modern Standard)"}
+TASKS = {
+    "script": "Write a short video script with a strong hook in the first line, clear sections and a call to action at the end. Mark spoken lines plainly; put any on-screen text or shot notes in [square brackets].",
+    "ad": "Write an advert / promotional text: a catchy headline, 2-4 short persuasive lines about the benefit, and a clear call to action.",
+    "ideas": "Give 8 fresh, specific video ideas. For each: a one-line title and one sentence on how to film it.",
+    "voiceover": "Write a voice-over script meant to be read aloud: short sentences, natural rhythm, no stage directions, no emojis.",
+    "social": "Write a social media caption (2-4 short lines, may use a few emojis), then a blank line, then 10-15 relevant hashtags on one line.",
+    "hashtags": "Give 20 relevant hashtags on one line, mixing popular and specific ones. Output only the hashtags.",
+    "titles": "Give 10 catchy titles (for YouTube/TikTok/blog), one per line, no numbering.",
+    "improve": "Improve the text the user gives: fix spelling and grammar, make it clearer and more engaging, keep the meaning and the language. Output only the improved text.",
+    "music": "Suggest background music for this video: 6 suggestions of mood, genre and tempo (BPM), each with one line on where in the video it fits. Do not name copyrighted songs.",
+    "edit": "Give practical editing suggestions for this video: cuts, pacing, transitions, captions, colour and sound, as a short checklist.",
+    "poster": "Give 5 poster design ideas: headline text, layout, colours and imagery for each, as short bullet points.",
+}
+TONES = {"friendly": "warm and friendly", "formal": "formal and respectful", "funny": "light and funny", "inspiring": "inspiring and positive", "expert": "expert and educational, accurate and careful"}
+LENGTHS = {"short": "Keep it short.", "medium": "Medium length.", "long": "It can be long and detailed."}
+_model_cache = {}
+
+
+def http_json(url, body=None, headers=None, timeout=60):
+    req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json", **(headers or {})}, method="POST" if body is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def gemini_models():
+    if "gemini" not in _model_cache:
+        data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}&pageSize=200")
+        names = [m["name"].split("/", 1)[1] for m in data.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", [])]
+        flash = [n for n in names if "flash" in n and "lite" not in n and "image" not in n and "tts" not in n and "exp" not in n]
+        def ver(n):
+            m = re.search(r"(\d+(?:\.\d+)?)", n)
+            return float(m.group(1)) if m else 0
+        flash.sort(key=lambda n: (ver(n), "latest" in n), reverse=True)
+        _model_cache["gemini"] = flash or names
+    return _model_cache["gemini"]
+
+
+def call_gemini(system, user):
+    models = [GEMINI_MODEL] if GEMINI_MODEL else gemini_models()[:3]
+    last = None
+    for model in models:
+        try:
+            data = http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}",
+                             {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                              "generationConfig": {"temperature": 0.85, "maxOutputTokens": 1500}})
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts).strip()
+        except Exception as exc:  # try the next model (e.g. an old name that was retired)
+            last = exc
+    raise RuntimeError(f"gemini failed: {last}")
+
+
+def call_groq(system, user):
+    models = [GROQ_MODEL] if GROQ_MODEL else ["llama-3.3-70b-versatile"]
+    if not GROQ_MODEL:
+        try:
+            listed = [m["id"] for m in http_json("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {GROQ_API_KEY}"}).get("data", [])]
+            pref = [m for m in listed if "70b" in m or "gpt-oss-120b" in m or "scout" in m]
+            models = list(dict.fromkeys(models + pref + listed))[:4]
+        except Exception:
+            pass
+    last = None
+    for model in models:
+        try:
+            data = http_json("https://api.groq.com/openai/v1/chat/completions",
+                             {"model": model, "temperature": 0.85, "max_tokens": 1500,
+                              "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
+                             headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
+            return data["choices"][0]["message"]["content"].strip()
+        except Exception as exc:
+            last = exc
+    raise RuntimeError(f"groq failed: {last}")
+
+
+class WriteRequest(BaseModel):
+    task: str = "script"
+    prompt: str = Field(min_length=1, max_length=6000)
+    lang: str = "sw"
+    tone: str = "friendly"
+    length: str = "medium"
+    platform: str = ""
+
+
+@app.post("/write")
+def write(req: WriteRequest, request: Request, authorization=Header(default=None)):
+    trusted = require_access(request, authorization)
+    if not (GEMINI_API_KEY or GROQ_API_KEY):
+        raise HTTPException(503, "the writing assistant is off: add GEMINI_API_KEY or GROQ_API_KEY on the server")
+    if req.task not in TASKS:
+        raise HTTPException(422, "unknown task")
+    if not trusted:
+        charge_public(visitor(request), len(req.prompt) + 800)
+    system = (f"You are the writing assistant inside Digital Studio, a creative app used in Tanzania and East Africa. "
+              f"Always answer in {LANG_NAME.get(req.lang, 'Kiswahili')}. Tone: {TONES.get(req.tone, 'warm and friendly')}. "
+              f"{LENGTHS.get(req.length, '')} "
+              + (f"It is for {req.platform}; follow that platform's style and length. " if req.platform else "")
+              + "Write plain text only: no markdown symbols such as #, ** or bullet asterisks (hashtags are fine where asked). "
+              "Do not invent facts, statistics, prices or medical claims; if something must be filled in, leave a clear blank like ___.")
+    user = f"Task: {TASKS[req.task]}\n\nTopic or text from the user:\n{req.prompt.strip()}"
+    try:
+        text = call_gemini(system, user) if GEMINI_API_KEY else call_groq(system, user)
+    except Exception:
+        log.exception("write failed")
+        raise HTTPException(502, "the writing service didn't answer; try again")
+    text = re.sub(r"^\s*#{1,6}\s+", "", text, flags=re.M).replace("**", "")
+    return {"text": text, "task": req.task}

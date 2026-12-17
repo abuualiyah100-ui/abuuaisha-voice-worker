@@ -8,7 +8,9 @@ app_port: 7860
 pinned: false
 ---
 
-# ABUUAISHA DIGITAL STUDIO speech worker (v4)
+# ABUUAISHA DIGITAL STUDIO speech worker (v5)
+
+v5 adds the **writing assistant** (`/write`): video scripts, adverts, captions with hashtags, ideas, titles and more, in Kiswahili, English or Arabic.
 
 v4 adds **speech to text** (for subtitles, with word timings) and **translation** for Kiswahili, English and Arabic. Text to speech works exactly as before.
 
@@ -43,6 +45,15 @@ Free Render services sleep after 15 minutes without visitors and take about a mi
 - `/capabilities` now also says `stt`, `stt_model`, `stt_max_seconds` and `translate`
 
 New settings (all optional): `ENABLE_STT` (1), `WHISPER_MODEL` (base), `STT_MAX_SECONDS` (900), `PUBLIC_STT_MAX_SECONDS` (300), `PUBLIC_DAILY_STT_SECONDS` (1200), `ENABLE_TRANSLATE` (1), `TRANSLATE_MAX_CHARS` (20000).
+
+## Writing assistant (v5)
+Add **one** free key in Render → Environment (keep it there, never in the website):
+- `GEMINI_API_KEY` — from aistudio.google.com (Get API key). Free tier, rate-limited.
+- or `GROQ_API_KEY` — from console.groq.com (API Keys). Free tier, rate-limited.
+Optional: `GEMINI_MODEL` / `GROQ_MODEL` to force a model; left empty, the server picks a current model itself, so retired model names don't break it.
+- `POST /write` `{task, prompt, lang, tone, length, platform}` → `{text}`; tasks: script, ad, ideas, voiceover, social, hashtags, titles, improve, music, edit, poster.
+- `/capabilities` now says `write: true` when a key is set.
+Free tiers can change their limits; check each provider's terms before charging customers for text made with them.
 
 ## Speech to text and translation: honest notes
 - Whisper runs on the server's own CPU. On Render's free 0.1 CPU it is slow: expect several minutes for one minute of audio, and about a minute extra the first time while the model downloads. A paid instance (or more CPU) makes it much faster.
