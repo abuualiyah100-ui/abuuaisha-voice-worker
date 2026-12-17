@@ -69,6 +69,7 @@ PUBLIC_MODE = os.environ.get("PUBLIC_MODE", "0") == "1"
 PUBLIC_DAILY_CHARS = int(os.environ.get("PUBLIC_DAILY_CHARS", "8000"))
 PUBLIC_MAX_CHARS = int(os.environ.get("PUBLIC_MAX_CHARS", "2000"))
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+OWNER_EMAIL = os.environ.get("OWNER_EMAIL", "salumabdulla100@gmail.com").strip().lower()
 # Sites whose visitors must be signed in to Digital Studio (Firebase) to use the AI. Default: Digital Studio only.
 FIREBASE_ORIGINS = [o.strip() for o in os.environ.get("FIREBASE_ORIGINS", "https://digital-studio1.netlify.app").split(",") if o.strip()]
 ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
@@ -231,16 +232,16 @@ _fb_count: dict = defaultdict(lambda: [0, ""])   # uid -> [uses, day]
 _fb_lock = threading.Lock()
 
 
-def _jwt_uid(token: str) -> str:
+def _jwt_claims(token: str) -> dict:
     import base64
     try:
         part = token.split(".")[1]
         data = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
         if data.get("aud") != FIREBASE_PROJECT_ID or data.get("exp", 0) < time.time():
-            return ""
-        return str(data.get("user_id") or data.get("sub") or "")
+            return {}
+        return data
     except Exception:
-        return ""
+        return {}
 
 
 def _fs_value(v):
@@ -287,7 +288,8 @@ def firebase_user(request: Request):
     hit = _fb_cache.get(token)
     if hit and hit[0] > time.time():
         return hit[1]
-    uid = _jwt_uid(token)
+    claims = _jwt_claims(token)
+    uid = str(claims.get("user_id") or claims.get("sub") or "")
     if not uid:
         return None
     try:
@@ -295,10 +297,14 @@ def firebase_user(request: Request):
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             return None
-        raise HTTPException(503, "account check failed, try again")
+        if e.code != 404:
+            raise HTTPException(503, "account check failed, try again")
+        doc = {}
     except Exception:
         raise HTTPException(503, "account check failed, try again")
-    user = {"uid": uid, "role": doc.get("role", "user"), "status": doc.get("status", "active"),
+    # The owner's account is free and unlimited as soon as it signs in. The token was checked by Firestore above.
+    owner = str(claims.get("email", "")).lower() == OWNER_EMAIL
+    user = {"uid": uid, "role": "owner" if owner else doc.get("role", "user"), "status": doc.get("status", "active"),
             "plan": doc.get("plan", "free"), "until": int(doc.get("planUntil") or 0)}
     if len(_fb_cache) > 5000:
         _fb_cache.clear()
