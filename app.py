@@ -1,5 +1,6 @@
 """
-ABUUAISHA DIGITAL STUDIO speech worker (v3).
+ABUUAISHA DIGITAL STUDIO speech worker (v4).
+New in v4: /transcribe (speech to text with timestamps, for subtitles) and /translate.
 Two free engines, both returning WAV audio:
   * Microsoft neural voices through the `edge-tts` package (no account or key; needs internet).
     Includes Kiswahili (Tanzania: Daudi, Rehema; Kenya: Rafiki, Zuri), many Arabic and English voices.
@@ -27,7 +28,7 @@ import wave
 from collections import defaultdict
 from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from huggingface_hub import hf_hub_download
@@ -45,6 +46,15 @@ except ImportError:  # the worker still runs with Piper only
     edge_tts = None
 from pydantic import BaseModel, Field
 
+try:
+    from faster_whisper import WhisperModel
+except ImportError:  # the worker still runs without speech to text
+    WhisperModel = None
+try:
+    from deep_translator import GoogleTranslator
+except ImportError:
+    GoogleTranslator = None
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("worker")
 
@@ -58,6 +68,16 @@ REPO = "rhasspy/piper-voices"
 # Piper voices: "1" = offer them (checked at startup, downloaded the first time someone uses one),
 # "0" = Microsoft voices only (best on very small free servers such as Render's 512 MB / 0.1 CPU).
 ENABLE_PIPER = os.environ.get("ENABLE_PIPER", "1") == "1"
+# Speech to text (subtitles). faster-whisper runs on this CPU; "base" fits Render's free 512 MB.
+# "small" understands Kiswahili much better but needs about 1 GB of memory (a paid instance).
+ENABLE_STT = os.environ.get("ENABLE_STT", "1") == "1"
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+STT_MAX_SECONDS = int(os.environ.get("STT_MAX_SECONDS", "900"))            # per file, trusted server
+PUBLIC_STT_MAX_SECONDS = int(os.environ.get("PUBLIC_STT_MAX_SECONDS", "300"))  # per file, public test mode
+PUBLIC_DAILY_STT_SECONDS = int(os.environ.get("PUBLIC_DAILY_STT_SECONDS", "1200"))
+# Translation uses the free Google Translate web service through deep-translator (no key, unofficial).
+ENABLE_TRANSLATE = os.environ.get("ENABLE_TRANSLATE", "1") == "1"
+TRANSLATE_MAX_CHARS = int(os.environ.get("TRANSLATE_MAX_CHARS", "20000"))
 PIPER_KEEP = int(os.environ.get("PIPER_KEEP", "2"))   # how many Piper voices stay loaded in memory
 
 # Gender is only filled in where public voice listings agree; otherwise it is None
@@ -238,6 +258,11 @@ def capabilities(request: Request, authorization=Header(default=None)):
                   + [{"id": vid, "engine": "piper", **{k: v for k, v in CATALOG[vid].items() if k != "path"}}
                      for vid in CATALOG if vid in piper_available],
         "loading": not loading_done.is_set(),
+        "stt": ENABLE_STT and WhisperModel is not None,
+        "stt_model": WHISPER_MODEL,
+        "stt_max_seconds": STT_MAX_SECONDS if trusted else min(STT_MAX_SECONDS, PUBLIC_STT_MAX_SECONDS),
+        "translate": ENABLE_TRANSLATE and GoogleTranslator is not None,
+        "languages": ["sw", "en", "ar"],
     }
 
 
@@ -402,3 +427,129 @@ def synthesize(req: SynthesisRequest, request: Request, authorization=Header(def
     if remaining is not None:
         headers["X-Remaining"] = str(remaining)
     return Response(out.getvalue(), media_type="audio/wav", headers=headers)
+
+
+# ---- speech to text (v4) ----------------------------------------------------
+_stt_model = None
+_stt_lock = threading.Lock()
+_stt_usage: dict = defaultdict(lambda: [0.0, ""])
+
+
+def stt_model():
+    """Loads Whisper on first use (a minute on a small server), then keeps it."""
+    global _stt_model
+    with _stt_lock:
+        if _stt_model is None:
+            threads = int(os.environ.get("STT_THREADS", "0")) or max(1, os.cpu_count() or 1)
+            _stt_model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8", cpu_threads=threads)
+            log.info("whisper %s loaded", WHISPER_MODEL)
+        return _stt_model
+
+
+def to_pcm16k(data: bytes) -> bytes:
+    """Any audio or video file -> raw 16 kHz mono 16-bit samples (what Whisper wants)."""
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn",
+                          "-ac", "1", "-ar", "16000", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"],
+                         input=data, capture_output=True, timeout=300)
+    if out.returncode != 0 or len(out.stdout) < 1000:
+        raise HTTPException(422, "could not read the audio in this file")
+    return out.stdout
+
+
+def wav_seconds(pcm: bytes) -> float:
+    return len(pcm) / 32000.0
+
+
+def charge_stt(who: str, seconds: float) -> None:
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with _usage_lock:
+        used, d = _stt_usage[who]
+        if d != day:
+            used = 0.0
+        if used + seconds > PUBLIC_DAILY_STT_SECONDS:
+            raise HTTPException(429, f"daily test limit reached ({PUBLIC_DAILY_STT_SECONDS // 60} minutes of audio)")
+        _stt_usage[who] = [used + seconds, day]
+
+
+@app.post("/transcribe")
+def transcribe(request: Request, file: UploadFile = File(...), language: str = Form("auto"),
+               task: str = Form("transcribe"), authorization=Header(default=None)):
+    trusted = require_access(request, authorization)
+    if not ENABLE_STT or WhisperModel is None:
+        raise HTTPException(503, "speech to text is turned off on this server")
+    raw = file.file.read(200 * 1024 * 1024 + 1)
+    if len(raw) > 200 * 1024 * 1024:
+        raise HTTPException(413, "file too large (200 MB max)")
+    pcm = to_pcm16k(raw)
+    seconds = wav_seconds(pcm)
+    limit = STT_MAX_SECONDS if trusted else min(STT_MAX_SECONDS, PUBLIC_STT_MAX_SECONDS)
+    if seconds > limit:
+        raise HTTPException(413, f"audio is longer than {limit // 60} minutes; trim it first")
+    if not trusted:
+        charge_stt(visitor(request), seconds)
+    lang = language if language in ("sw", "en", "ar") else None
+    try:
+        import numpy as np
+        audio = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
+        segs, info = stt_model().transcribe(audio, language=lang, task="translate" if task == "translate" else "transcribe",
+                                            vad_filter=True, word_timestamps=True, beam_size=1)
+        out = []
+        for sg in segs:
+            words = [{"start": round(w.start, 2), "end": round(w.end, 2), "word": w.word} for w in (sg.words or [])]
+            out.append({"start": round(sg.start, 2), "end": round(sg.end, 2), "text": sg.text.strip(), "words": words})
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("transcription failed")
+        raise HTTPException(500, "transcription failed")
+    return {"language": info.language, "duration": round(seconds, 2), "segments": out}
+
+
+# ---- translation (v4) -------------------------------------------------------
+class TranslateRequest(BaseModel):
+    texts: list[str] = Field(min_length=1, max_length=2000)
+    source: str = "auto"
+    target: str
+
+
+@app.post("/translate")
+def translate(req: TranslateRequest, request: Request, authorization=Header(default=None)):
+    trusted = require_access(request, authorization)
+    if not ENABLE_TRANSLATE or GoogleTranslator is None:
+        raise HTTPException(503, "translation is turned off on this server")
+    if req.target not in ("sw", "en", "ar") or req.source not in ("auto", "sw", "en", "ar"):
+        raise HTTPException(422, "languages: sw, en, ar")
+    chars = sum(len(t) for t in req.texts)
+    if chars > TRANSLATE_MAX_CHARS:
+        raise HTTPException(413, f"up to {TRANSLATE_MAX_CHARS} characters per request")
+    if not trusted:
+        charge_public(visitor(request), chars)
+    tr = GoogleTranslator(source=req.source, target=req.target)
+    # send lines in batches of about 4000 characters; a numbered marker keeps the lines apart
+    out, batch, size = [], [], 0
+
+    def flush(items):
+        if not items:
+            return
+        joined = "\n".join(f"[{i}] {t}" for i, t in enumerate(items))
+        res = tr.translate(joined) or ""
+        parts = {}
+        for line in res.split("\n"):
+            m = re.match(r"\s*\[(\d+)\]\s*(.*)", line)
+            if m:
+                parts[int(m.group(1))] = m.group(2).strip()
+        for i, t in enumerate(items):  # anything that lost its marker is translated on its own
+            out.append(parts.get(i) or (tr.translate(t) if t.strip() else t) or t)
+
+    try:
+        for t in req.texts:
+            if size + len(t) > 4000:
+                flush(batch)
+                batch, size = [], 0
+            batch.append(t)
+            size += len(t) + 8
+        flush(batch)
+    except Exception:
+        log.exception("translation failed")
+        raise HTTPException(502, "the translation service didn't answer; try again")
+    return {"texts": out, "target": req.target}

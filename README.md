@@ -8,7 +8,9 @@ app_port: 7860
 pinned: false
 ---
 
-# ABUUAISHA DIGITAL STUDIO speech worker
+# ABUUAISHA DIGITAL STUDIO speech worker (v4)
+
+v4 adds **speech to text** (for subtitles, with word timings) and **translation** for Kiswahili, English and Arabic. Text to speech works exactly as before.
 
 Free voices on a free Hugging Face CPU Space, no account or API key:
 
@@ -22,6 +24,8 @@ Free voices on a free Hugging Face CPU Space, no account or API key:
    - `PUBLIC_MODE` = `1`
    - `ALLOWED_ORIGINS` = your website address, e.g. `https://abuuaisha-studio.netlify.app`
    - `ENABLE_PIPER` = `0` (Microsoft voices only; best for the free 0.1 CPU)
+   - `ALLOWED_ORIGINS` must also list your Digital Studio address, e.g. `https://abuuaisha-studio.netlify.app,https://digital-studio.netlify.app` (comma separated)
+   - `WHISPER_MODEL` = `base` (fits the free 512 MB; `small` understands Kiswahili far better but needs a paid instance with about 1 GB)
 4. Deploy. Your address will be `https://<name>.onrender.com`.
 
 Free Render services sleep after 15 minutes without visitors and take about a minute to wake.
@@ -33,6 +37,17 @@ Free Render services sleep after 15 minutes without visitors and take about a mi
 - `POST /synthesize` `{text, voice_id, speed, volume, paragraph_pause, sentence_pause, stability}` → `audio/wav`
   (`stability` 0–1 maps to Piper's noise settings: lower = more expressive, higher = steadier)
   (`[pause 2s]` / `[pumzika 2s]` tags inside the text become real silence, up to 5 s)
+
+- `POST /transcribe` (multipart form: `file`, `language` = auto/sw/en/ar) → `{language, duration, segments:[{start, end, text, words}]}`
+- `POST /translate` `{texts:[...], source:"auto", target:"sw"|"en"|"ar"}` → `{texts:[...]}`
+- `/capabilities` now also says `stt`, `stt_model`, `stt_max_seconds` and `translate`
+
+New settings (all optional): `ENABLE_STT` (1), `WHISPER_MODEL` (base), `STT_MAX_SECONDS` (900), `PUBLIC_STT_MAX_SECONDS` (300), `PUBLIC_DAILY_STT_SECONDS` (1200), `ENABLE_TRANSLATE` (1), `TRANSLATE_MAX_CHARS` (20000).
+
+## Speech to text and translation: honest notes
+- Whisper runs on the server's own CPU. On Render's free 0.1 CPU it is slow: expect several minutes for one minute of audio, and about a minute extra the first time while the model downloads. A paid instance (or more CPU) makes it much faster.
+- The `base` model is good for English and Arabic and only fair for Kiswahili; always read the subtitles through before publishing. `small` is clearly better for Kiswahili.
+- Translation uses the free Google Translate web service through `deep-translator`. Like edge-tts it is unofficial and could change; check Google's terms before selling translations made with it.
 
 ## Free-tier facts
 - A free Space sleeps after a period without traffic; the first request after that takes a minute or two while it wakes and reloads voices.
